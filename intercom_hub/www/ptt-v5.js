@@ -3,6 +3,9 @@
  *
  * Connects to the Intercom Hub add-on via WebSocket and provides
  * push-to-talk functionality from any web browser.
+ *
+ * Mic is only acquired when PTT is pressed and released when PTT is released.
+ * This prevents holding the mic when the app is backgrounded.
  */
 
 class IntercomPTT {
@@ -11,13 +14,15 @@ class IntercomPTT {
         this.audioContext = null;
         this.mediaStream = null;
         this.workletNode = null;
+        this.mediaSource = null;
         this.websocket = null;
         this.isConnected = false;
         this.isTransmitting = false;
         this.isReceiving = false;
+        this.isInitialized = false;
+        this.workletReady = false;
 
         // Audio playback
-        this.playbackQueue = [];
         this.nextPlayTime = 0;
 
         // UI Elements
@@ -66,6 +71,17 @@ class IntercomPTT {
                 this.stopTransmit(e);
             }
         });
+
+        // Suspend audio/websocket when app is backgrounded
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) {
+                this.suspend();
+            } else {
+                this.resume();
+            }
+        });
+        window.addEventListener('pagehide', () => this.suspend());
+        window.addEventListener('pageshow', () => this.resume());
     }
 
     showError(message) {
@@ -92,72 +108,35 @@ class IntercomPTT {
 
     async initialize() {
         try {
+            // Create audio context for playback only (16kHz to match protocol)
+            this.audioContext = new AudioContext({ sampleRate: 16000 });
+
+            // Pre-load the worklet module so it's ready when PTT is pressed
+            await this.audioContext.audioWorklet.addModule('ptt-processor.js');
+            this.workletReady = true;
+
             // Check if we're in a secure context (HTTPS or localhost)
-            const isSecure = window.isSecureContext;
+            this.micEnabled = window.isSecureContext;
 
-            if (isSecure) {
-                // Request microphone permission
-                this.mediaStream = await navigator.mediaDevices.getUserMedia({
-                    audio: {
-                        echoCancellation: true,
-                        noiseSuppression: true,
-                        autoGainControl: true,
-                        sampleRate: 16000,
-                        channelCount: 1
-                    }
-                });
-
-                // Create audio context (16kHz to match protocol)
-                this.audioContext = new AudioContext({ sampleRate: 16000 });
-
-                // Load AudioWorklet
-                await this.audioContext.audioWorklet.addModule('ptt-processor.js');
-
-                // Create worklet node
-                this.workletNode = new AudioWorkletNode(this.audioContext, 'ptt-processor');
-
-                // Handle audio frames from worklet
-                this.workletNode.port.onmessage = (event) => {
-                    if (event.data.type === 'audio' && this.isConnected && this.isTransmitting) {
-                        this.sendAudio(event.data.pcm);
-                    }
-                };
-
-                // Connect microphone to worklet
-                const source = this.audioContext.createMediaStreamSource(this.mediaStream);
-                source.connect(this.workletNode);
-
-                this.micEnabled = true;
-            } else {
-                // No mic access over HTTP - show warning but continue
+            if (!this.micEnabled) {
                 console.warn('Microphone requires HTTPS. Receive-only mode.');
                 this.showError('Microphone requires HTTPS. You can listen but not talk.');
-                this.micEnabled = false;
-
-                // Still create audio context for playback
-                this.audioContext = new AudioContext({ sampleRate: 16000 });
             }
 
             // Hide init overlay
             this.initOverlay.classList.add('hidden');
+            this.isInitialized = true;
 
             // Connect WebSocket
             this.connectWebSocket();
 
         } catch (error) {
             console.error('Initialization error:', error);
-            if (error.name === 'NotAllowedError') {
-                this.showError('Microphone permission denied. Please allow access and reload.');
-            } else if (error.name === 'NotFoundError') {
-                this.showError('No microphone found. Please connect a microphone.');
-            } else if (error.name === 'NotSupportedError') {
-                this.showError('Microphone requires HTTPS connection.');
-            } else {
-                this.showError('Failed to initialize: ' + error.message);
-            }
+            this.showError('Failed to initialize: ' + error.message);
 
             // Still try to connect for receive-only
             this.initOverlay.classList.add('hidden');
+            this.isInitialized = true;
             this.micEnabled = false;
             this.connectWebSocket();
         }
@@ -257,7 +236,7 @@ class IntercomPTT {
         }
     }
 
-    startTransmit(event) {
+    async startTransmit(event) {
         if (!this.isConnected || this.isTransmitting) return;
 
         // Check if mic is available
@@ -272,21 +251,56 @@ class IntercomPTT {
             return;
         }
 
-        this.isTransmitting = true;
-        this.pttButton.classList.add('active', 'transmitting');
-        this.updateStatus('transmitting');
+        try {
+            // Acquire microphone NOW
+            this.mediaStream = await navigator.mediaDevices.getUserMedia({
+                audio: {
+                    echoCancellation: true,
+                    noiseSuppression: true,
+                    autoGainControl: true,
+                    sampleRate: 16000,
+                    channelCount: 1
+                }
+            });
 
-        // Tell worklet to start capturing
-        if (this.workletNode) {
+            // Resume audio context if suspended
+            if (this.audioContext.state === 'suspended') {
+                await this.audioContext.resume();
+            }
+
+            // Create worklet node
+            this.workletNode = new AudioWorkletNode(this.audioContext, 'ptt-processor');
+
+            // Handle audio frames from worklet
+            this.workletNode.port.onmessage = (event) => {
+                if (event.data.type === 'audio' && this.isConnected && this.isTransmitting) {
+                    this.sendAudio(event.data.pcm);
+                }
+            };
+
+            // Connect microphone to worklet
+            this.mediaSource = this.audioContext.createMediaStreamSource(this.mediaStream);
+            this.mediaSource.connect(this.workletNode);
+
+            this.isTransmitting = true;
+            this.pttButton.classList.add('active', 'transmitting');
+            this.updateStatus('transmitting');
+
+            // Tell worklet to start capturing
             this.workletNode.port.postMessage({ type: 'ptt', active: true });
-        }
 
-        // Tell server we're transmitting
-        if (this.websocket && this.websocket.readyState === WebSocket.OPEN) {
-            this.websocket.send(JSON.stringify({
-                type: 'ptt_start',
-                target: this.targetSelect.value
-            }));
+            // Tell server we're transmitting
+            if (this.websocket && this.websocket.readyState === WebSocket.OPEN) {
+                this.websocket.send(JSON.stringify({
+                    type: 'ptt_start',
+                    target: this.targetSelect.value
+                }));
+            }
+
+        } catch (error) {
+            console.error('Failed to start transmit:', error);
+            this.showError('Microphone error: ' + error.message);
+            this.releaseMic();
         }
     }
 
@@ -309,6 +323,27 @@ class IntercomPTT {
         if (this.websocket && this.websocket.readyState === WebSocket.OPEN) {
             this.websocket.send(JSON.stringify({ type: 'ptt_stop' }));
         }
+
+        // Release microphone immediately
+        this.releaseMic();
+    }
+
+    releaseMic() {
+        // Disconnect and clean up worklet
+        if (this.mediaSource) {
+            this.mediaSource.disconnect();
+            this.mediaSource = null;
+        }
+        if (this.workletNode) {
+            this.workletNode.disconnect();
+            this.workletNode = null;
+        }
+
+        // Stop all mic tracks - this releases the mic
+        if (this.mediaStream) {
+            this.mediaStream.getTracks().forEach(track => track.stop());
+            this.mediaStream = null;
+        }
     }
 
     sendAudio(pcmBuffer) {
@@ -328,6 +363,11 @@ class IntercomPTT {
 
     playAudio(pcmBuffer) {
         if (!this.audioContext) return;
+
+        // Resume context if needed (mobile browsers suspend it)
+        if (this.audioContext.state === 'suspended') {
+            this.audioContext.resume();
+        }
 
         // Convert Int16 to Float32
         const int16 = new Int16Array(pcmBuffer);
@@ -353,6 +393,51 @@ class IntercomPTT {
         }
         source.start(this.nextPlayTime);
         this.nextPlayTime += buffer.duration;
+    }
+
+    suspend() {
+        if (!this.isInitialized) return;
+
+        console.log('Suspending - app backgrounded');
+
+        // Stop any active transmission and release mic
+        if (this.isTransmitting) {
+            this.stopTransmit();
+        }
+
+        // Close WebSocket to stop receiving audio
+        if (this.websocket) {
+            this.websocket.onclose = null; // Prevent auto-reconnect
+            this.websocket.close();
+            this.websocket = null;
+        }
+        this.isConnected = false;
+
+        // Suspend audio context (stops playback)
+        if (this.audioContext && this.audioContext.state === 'running') {
+            this.audioContext.suspend();
+        }
+
+        // Update UI
+        this.connStatus.textContent = 'Suspended';
+        this.connStatus.className = 'status-value status-disconnected';
+        this.pttButton.classList.add('disabled');
+    }
+
+    resume() {
+        if (!this.isInitialized) return;
+
+        console.log('Resuming - app foregrounded');
+
+        // Resume audio context
+        if (this.audioContext && this.audioContext.state === 'suspended') {
+            this.audioContext.resume();
+        }
+
+        // Reconnect WebSocket if not connected
+        if (!this.websocket || this.websocket.readyState !== WebSocket.OPEN) {
+            this.connectWebSocket();
+        }
     }
 }
 
