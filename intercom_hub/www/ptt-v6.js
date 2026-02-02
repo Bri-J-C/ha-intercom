@@ -265,6 +265,17 @@ class IntercomPTT {
 
     handleMessage(msg) {
         switch (msg.type) {
+            case 'init':
+                // Initial connection - set version and status
+                if (msg.version) {
+                    const versionEl = document.querySelector('.version');
+                    if (versionEl) versionEl.textContent = `v${msg.version}`;
+                }
+                if (msg.status) {
+                    this.updateStatus(msg.status);
+                }
+                break;
+
             case 'state':
                 this.updateStatus(msg.status);
                 if (msg.status === 'receiving') {
